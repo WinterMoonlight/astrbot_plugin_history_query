@@ -2,11 +2,11 @@ import {clone, escapeHTML as esc, splitNames, parseSource, makeSource, entry, se
 
 const $ = selector => document.querySelector(selector);
 const sections = {
-  overview:['使用概况','先选机器人和可查询的人，再开启查询。'],
+  overview:['概览','仅限授权用户在私聊中查询机器人已保存的记录。'],
   instances:['连接机器人','选择已在 AstrBot 接入的机器人，并核对它的 QQ 号。'],
-  readers:['谁能查询','给每个人单独设置：可以查哪些群、哪些人的私聊。'],
-  aliases:['常用名称','给群聊或私聊起个好记的名字，聊天时就能这样称呼它。'],
-  limits:['查询设置','决定一次翻多少条、最多花多长时间。拿不准时保留默认值即可。'],
+  readers:['查询权限','分别指定每位用户可查的群聊和私聊。'],
+  aliases:['会话别名','给群聊或私聊起个好记的名字，聊天时就能这样称呼它。'],
+  limits:['查询设置','设置读取条数、执行时间和日志开关。'],
 };
 const state = {snapshot:null,draft:null,tab:'overview',reader:0,busy:false,groups:{},validationIssue:false,
   groupPlatform:'',privatePlatform:'',groupPeer:'',privatePeer:''};
@@ -84,12 +84,12 @@ $('#confirm-cancel').addEventListener('click',()=>finishConfirm(false));
 $('#confirm-dialog').addEventListener('cancel',event=>{event.preventDefault();finishConfirm(false);});
 
 function markDirty() {
-  const changed=dirty();$('#dirty-badge').textContent=changed?'未保存':'已保存';$('#dirty-badge').classList.toggle('unsaved',changed);
+  const changed=dirty();
+  $('.save-bar').hidden=!changed;
   $('#save-button').disabled=state.busy||!changed;$('#discard-button').disabled=state.busy||!changed;
   $('#save-button').textContent=state.busy?'处理中…':'保存设置';
   $('#refresh-button').disabled=state.busy;
-  $('#save-hint').textContent=!state.snapshot?'设置尚未加载':changed?'有修改，保存后生效':'已保存，可以回到聊天中使用';
-  for(const key of ['instances','readers','aliases']) document.querySelector(`[data-count="${key}"]`).textContent=state.draft?.[key]?.length||0;
+  $('#save-hint').textContent='有未保存的更改';
   document.querySelectorAll('[data-action="select-reader"]').forEach(button=>{
     const reader=state.draft.readers[Number(button.dataset.index)];
     if(reader){button.querySelector('strong').textContent=reader.user_id||'未填写 QQ 号';button.querySelector('small').textContent=reader.platform_id||'未选择机器人';}
@@ -120,18 +120,28 @@ function empty(title,description,action,label) {
 }
 
 function overview() {
-  const d=state.draft;const s=state.snapshot.status;
-  const steps=[['连接机器人',d.instances.length>0,'选择连接，核对 QQ 号。','instances'],
-    ['决定谁能查',d.readers.length>0,'添加 QQ 号，再选可查的聊天。','readers'],
-    ['起个常用名称',d.aliases.length>0,'可选，比如“英语群”或“小王”。','aliases']];
-  return `<div class="stats">${[['instances','已配置的机器人','个'],['readers','可查询的人','人'],['aliases','常用名称','项']].map(([key,label,unit])=>`<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${d[key].length}<small>${unit}</small></div></div>`).join('')}</div>
-    <div class="section">${switchRow('开启聊天记录查询','enabled',d.enabled,'只对下方设置好的人开放，在私聊机器人时使用。','打开后，机器人会根据聊天内容判断是否需要查历史。没有添加的人仍能正常聊天，但不能查询其他聊天的记录。')}
-    <div class="runtime-line"><span>AstrBot <strong>${esc(s.astrbot_version)}</strong></span><span>正在查询 <strong>${Number(s.active_queries)||0}</strong></span><span>等待查询 <strong>${Number(s.queued_queries)||0}</strong></span><span>状态按刷新时显示</span></div></div>
-    <div class="overview-columns"><div class="section"><div class="section-title"><h3>简单三步，准备好就能查</h3></div>
-    <div class="steps">${steps.map(([title,done,description,tab],i)=>`<div class="step"><span class="step-check ${done?'done':''}">${done?'✓':i+1}</span><div class="step-copy"><strong>${title}</strong><p>${description}</p></div><button type="button" class="small quiet" data-action="navigate" data-tab="${tab}">${done?'修改':'设置'} →</button></div>`).join('')}</div></div>
-    <div class="section"><div class="section-title"><h3>像平常一样问它</h3><p>保存设置后，直接私聊机器人。</p></div>
-    <div class="example">英语群昨天布置了什么作业？</div><div class="example">帮我看看和小王最近聊了什么。</div>
-    <p class="help">只能查到机器人已保存的记录。私聊缺少可靠时间时，会按“私聊回看条数”往前翻。</p></div></div>`;
+  const {draft, snapshot} = state;
+  const status = snapshot.status;
+  const rows = [
+    ['instances', '机器人', '已绑定的 AstrBot 连接', draft.instances.length + ' 个'],
+    ['readers', '查询权限', '可查询的用户与授权范围', draft.readers.length + ' 人'],
+    ['aliases', '会话别名', '群聊与联系人的常用名称', draft.aliases.length + ' 项'],
+    ['limits', '查询设置', '读取上限、超时与日志', '私聊回看 ' + (draft.limits.private_recent_scan ?? '—') + ' 条'],
+  ];
+  return `<div class="section access">
+    ${switchRow('允许历史查询','enabled',draft.enabled,'关闭后保留现有授权和查询设置。')}
+    <div class="runtime-line"><span>AstrBot <strong>${esc(status.astrbot_version)}</strong></span>
+      <span>正在查询 <strong>${Number(status.active_queries)||0}</strong></span>
+      <span>排队 <strong>${Number(status.queued_queries)||0}</strong></span>
+      </div>
+    </div>
+    <h3 class="group-title">当前配置</h3>
+    <div class="section shortcuts">${rows.map(([tab,title,description,value])=>
+      `<button type="button" data-action="navigate" data-tab="${tab}">
+        <span><strong>${title}</strong><small>${description}</small></span>
+        <span class="row-value">${esc(value)}</span>
+        <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg>
+      </button>`).join('')}</div>`;
 }
 
 function instances() {
@@ -152,32 +162,32 @@ function sourceName(source) {
 }
 function sourceSection(reader,index,kind) {
   const group=kind==='group';const key=group?'groups':'private_sessions';const prefix=group?'group':'private';
-  const title=group?'可以查哪些群':'可以查谁的私聊';const selected=state[`${prefix}Platform`];
+  const title=group?'授权群聊':'授权私聊';const selected=state[`${prefix}Platform`];
   const current=state.draft.instances.some(item=>item.platform_id===selected)?selected:state.draft.instances[0]?.platform_id||'';
   state[`${prefix}Platform`]=current;
   const catalog=state.groups[current]||[];
   return `<div class="subsection"><div class="source-heading"><div class="field-label"><h3>${title}</h3>${helpButton(title,group?'添加后，这个人才能查指定群的已保存记录。机器人已退群，或暂时无法确认还在群里时，会暂停该群的查询。':'添加对方 QQ 后，这个人就能查对方与机器人的已保存 AI 对话，包括机器人的回复。不是 QQ 客户端里的完整聊天记录，也不保证每条都有发送时间。')}</div>
     ${group?'<button type="button" class="small quiet" data-action="load-groups">获取群列表</button>':''}</div>
-    <div class="source-builder"><label class="field"><span>在哪个机器人上</span><select data-ui="${prefix}Platform">${options(current)}</select></label>
+    <div class="source-builder"><label class="field"><span>来源机器人</span><select data-ui="${prefix}Platform">${options(current)}</select></label>
     <label class="field"><span>${group?'群号':'对方的 QQ 号'}</span><input data-ui="${prefix}Peer" value="${esc(state[`${prefix}Peer`])}" inputmode="numeric" placeholder="${group?'输入群号，或从列表选择':'填写允许被查看的 QQ'}" ${group?'list="group-options"':''}></label>
     <button type="button" class="secondary" data-action="add-source" data-kind="${kind}" data-index="${index}">添加</button></div>
     ${group?`<datalist id="group-options">${catalog.map(item=>`<option value="${esc(item.id)}">${esc(item.name)}</option>`).join('')}</datalist>`:''}
     ${reader[key].length?`<div class="chips">${reader[key].map((source,j)=>`<div class="chip" title="${esc(source)}"><span>${esc(sourceName(source))}</span><button type="button" aria-label="移除${esc(sourceName(source))}" data-action="remove-source" data-index="${index}" data-key="${key}" data-item="${j}">×</button></div>`).join('')}</div>`:`<p class="empty-chips">还没有单独添加${group?'群聊':'私聊'}。</p>`}</div>`;
 }
 function allScopes(reader,index) {
-  return `<div class="subsection"><div class="field-label"><h3>也可以开放全部聊天</h3>${helpButton('开放全部聊天','勾选后，这个人可以查所选机器人上的全部群聊或全部私聊，后续新增的也包含在内。仍只读取已保存且当前允许访问的记录。')}</div><p class="help">勾选后不用逐个添加，之后新增的聊天也会包含在内。</p>
+  return `<div class="subsection"><div class="field-label"><h3>批量授权</h3>${helpButton('开放全部聊天','勾选后，这个人可以查所选机器人上的全部群聊或全部私聊，后续新增的也包含在内。仍只读取已保存且当前允许访问的记录。')}</div><p class="help">勾选后不用逐个添加，之后新增的聊天也会包含在内。</p>
     <div class="grid">${[['all_groups_on','全部群聊'],['all_private_on','全部私聊']].map(([key,label])=>`<div><h3>${label}</h3><div class="scope-checks">${state.draft.instances.map(instance=>`<label class="scope-check"><input type="checkbox" aria-label="${esc(instance.platform_id)}：${label}" data-array-path="readers.${index}.${key}" data-member="${esc(instance.platform_id)}" ${reader[key].includes(instance.platform_id)?'checked':''}><span>${esc(instance.platform_id)}</span></label>`).join('')}</div></div>`).join('')}</div>
     ${reader.all_private_on.length?'<p class="inline-note">已开放全部私聊：这个人也能查看其他人与机器人的已保存对话。</p>':''}</div>`;
 }
 function readers() {
   if (!state.draft.instances.length) return `<div class="section">${empty('先连接一个机器人','添加机器人后，就能选择谁可以查它保存的记录。','goto-instances','去连接机器人')}</div>`;
   const values=state.draft.readers;
-  if (!values.length) return `<div class="section">${empty('还没有人可以查询','先添加一个人的 QQ 号，再为他选择可以查的群和私聊。','add-reader','添加可查询的人')}</div>`;
+  if (!values.length) return `<div class="section">${empty('还没有人可以查询','先添加一个人的 QQ 号，再为他选择可以查的群和私聊。','add-reader','添加授权用户')}</div>`;
   state.reader=Math.min(state.reader,values.length-1);const index=state.reader;const reader=values[index];
-  return `<div class="section"><div class="toolbar"><div><h3>可查询的人</h3><p>仅允许这些人在私聊机器人时查询。</p></div><button type="button" class="secondary" data-action="add-reader">＋ 添加一个人</button></div>
-    <div class="reader-workspace"><div class="reader-list" aria-label="可查询的人">${values.map((item,i)=>`<button type="button" class="reader-choice ${i===index?'selected':''}" data-action="select-reader" data-index="${i}" aria-pressed="${i===index}"><strong>${esc(item.user_id||'未填写 QQ 号')}</strong><small>${esc(item.platform_id||'未选择机器人')}</small></button>`).join('')}</div>
-    <div class="reader-detail"><div class="card-top"><h3>这个人是谁</h3><button type="button" class="small quiet danger" data-action="remove-reader" data-index="${index}">移除这个人</button></div>
-    <div class="grid">${selectField('他向哪个机器人提问',`readers.${index}.platform_id`,reader.platform_id,'这个人必须私聊此处选中的机器人，才能使用下面设置的查询范围。在其他机器人上提问，需要另行添加。')}${field('他的 QQ 号',`readers.${index}.user_id`,reader.user_id,'按实际发消息的 QQ 号识别人，不看昵称，也不相信聊天中自称的身份。这里只开放查询功能，不会把他设为 AstrBot 管理员。','inputmode="numeric" placeholder="填写可以发起查询的 QQ"')}</div>
+  return `<div class="section"><div class="toolbar"><div><h3>授权用户</h3><p>仅允许这些人在私聊机器人时查询。</p></div><button type="button" class="secondary" data-action="add-reader">＋ 添加用户</button></div>
+    <div class="reader-workspace"><div class="reader-list" aria-label="授权用户">${values.map((item,i)=>`<button type="button" class="reader-choice ${i===index?'selected':''}" data-action="select-reader" data-index="${i}" aria-pressed="${i===index}"><strong>${esc(item.user_id||'未填写 QQ 号')}</strong><small>${esc(item.platform_id||'未选择机器人')}</small></button>`).join('')}</div>
+    <div class="reader-detail"><div class="card-top"><h3>用户信息</h3><button type="button" class="small quiet danger" data-action="remove-reader" data-index="${index}">移除用户</button></div>
+    <div class="grid">${selectField('接收查询的机器人',`readers.${index}.platform_id`,reader.platform_id,'这个人必须私聊此处选中的机器人，才能使用下面设置的查询范围。在其他机器人上提问，需要另行添加。')}${field('用户 QQ 号',`readers.${index}.user_id`,reader.user_id,'按实际发消息的 QQ 号识别人，不看昵称，也不相信聊天中自称的身份。这里只开放查询功能，不会把他设为 AstrBot 管理员。','inputmode="numeric" placeholder="填写可以发起查询的 QQ"')}</div>
     ${sourceSection(reader,index,'group')}${sourceSection(reader,index,'private')}${allScopes(reader,index)}</div></div></div>`;
 }
 
@@ -185,10 +195,10 @@ function aliases() {
   if (!state.draft.instances.length) return `<div class="section">${empty('先连接一个机器人','添加机器人后，就能为它的群聊或私聊起名字。','goto-instances','去连接机器人')}</div>`;
   return `<div class="section"><div class="toolbar"><div><h3>换个好记的称呼</h3><p>本来就能按群名找到的群，不用重复添加。</p></div><button type="button" class="secondary" data-action="add-alias">＋ 添加名称</button></div>
   ${state.draft.aliases.length?state.draft.aliases.map((item,i)=>{const parsed=parseSource(item.source);return `<article class="form-card" data-alias-index="${i}"><div class="card-top"><h3><span class="serial">${String(i+1).padStart(2,'0')}</span>常用名称</h3><button type="button" class="small quiet danger" data-action="remove-alias" data-index="${i}">移除</button></div>
-    <div class="alias-source"><label class="field"><span>在哪个机器人上</span><select data-alias-part="platform">${options(parsed.platform||state.draft.instances[0].platform_id)}</select></label>
+    <div class="alias-source"><label class="field"><span>来源机器人</span><select data-alias-part="platform">${options(parsed.platform||state.draft.instances[0].platform_id)}</select></label>
     <label class="field"><span>给哪种聊天起名</span><select data-alias-part="kind"><option value="GroupMessage" ${parsed.kind==='GroupMessage'?'selected':''}>群聊</option><option value="FriendMessage" ${parsed.kind==='FriendMessage'?'selected':''}>私聊</option></select></label>
     <label class="field"><span>群号 / 对方的 QQ 号</span><input data-alias-part="peer" value="${esc(parsed.peer)}" inputmode="numeric" placeholder="填写群号或 QQ 号"></label></div>
-    <div class="field"><div class="field-label"><label for="alias-${i}">平时怎么称呼它</label>${helpButton('常用名称','每行一个名称，也可以用逗号分隔。多个聊天重名时，机器人会先问你指哪个。起名不会自动开放查询，仍需在“谁能查询”里设置范围。')}</div><textarea id="alias-${i}" data-path="aliases.${i}.names" data-value-type="list" placeholder="例如：英语群&#10;大学英语班">${esc(item.names.join('\n'))}</textarea></div></article>`;}).join(''):empty('用你熟悉的叫法','比如把一个群叫作“英语群”，把某个人的私聊叫作“小王”。','add-alias','添加名称')}</div>`;
+    <div class="field"><div class="field-label"><label for="alias-${i}">平时怎么称呼它</label>${helpButton('常用名称','每行一个名称，也可以用逗号分隔。多个聊天重名时，机器人会先问你指哪个。起名不会自动开放查询，仍需在“查询权限”里设置范围。')}</div><textarea id="alias-${i}" data-path="aliases.${i}.names" data-value-type="list" placeholder="例如：英语群&#10;大学英语班">${esc(item.names.join('\n'))}</textarea></div></article>`;}).join(''):empty('用你熟悉的叫法','比如把一个群叫作“英语群”，把某个人的私聊叫作“小王”。','add-alias','添加名称')}</div>`;
 }
 
 function limits() {
@@ -215,6 +225,7 @@ function limits() {
 function render() {
   if (!state.draft) return;
   hideHelp();
+  $('.editor').dataset.page=state.tab;
   const [title,description]=sections[state.tab];$('#section-title').textContent=title;$('#section-description').textContent=description;
   $('#navigation').querySelectorAll('[data-tab]').forEach(button=>{const selected=button.dataset.tab===state.tab;button.classList.toggle('is-active',selected);button.setAttribute('aria-pressed',String(selected));});
   const status=state.snapshot.status;const enabled=state.snapshot.config.enabled;
@@ -269,7 +280,7 @@ document.addEventListener('click',async event=>{
   const button=event.target.closest('button');if(!button||state.busy||!state.draft)return;
   const action=button.dataset.action;const index=Number(button.dataset.index);
   try{
-    if(button.closest('#navigation')||action==='navigate'){state.tab=button.dataset.tab;render();return;}
+    if(button.closest('#navigation')||action==='navigate'){state.tab=button.dataset.tab;render();if(action==='navigate')$('#navigation .is-active').focus({preventScroll:true});window.scrollTo(0,0);return;}
     if(action==='goto-instances'){state.tab='instances';render();return;}
     if(action==='add-instance'){state.draft.instances.push(entry('instances'));render();return;}
     if(action==='remove-instance'){
@@ -302,7 +313,7 @@ document.addEventListener('click',async event=>{
     if(action==='add-alias'){state.draft.aliases.push(entry('aliases'));render();return;}
     if(action==='remove-alias'){state.draft.aliases.splice(index,1);render();return;}
     if(action==='reset-limits'){
-      if(await confirmChange('恢复默认查询设置？','将条数、时间等限制恢复为默认值。可查询的人、聊天范围和常用名称保持不变。保存后生效。')){state.draft.limits=clone(state.snapshot.defaults.limits);render();}return;
+      if(await confirmChange('恢复默认查询设置？','将条数、时间等限制恢复为默认值。授权用户、聊天范围和常用名称保持不变。保存后生效。')){state.draft.limits=clone(state.snapshot.defaults.limits);render();}return;
     }
   }catch(e){toast(e.message||'操作未完成。',true);}
 });

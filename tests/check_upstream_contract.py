@@ -1,4 +1,4 @@
-"""Optional offline check against an exact AstrBot v4.29.4 source checkout.
+"""Optional offline check against verified AstrBot tool sources.
 
 Requires pydantic, jsonschema and deprecated in the test environment. No host
 startup or external requests. No upstream source is bundled into this project.
@@ -24,21 +24,25 @@ from deprecated import deprecated
 from pydantic import Field, model_validator
 from pydantic.dataclasses import dataclass
 
-from tests.host_stub import Context, Executor, host
+from tests.host_stub import Context, Executor, host, native_session
 from tests.support import Event, config, database, workspace
 
 
-EXPECTED = {
-    "astrbot/core/agent/tool.py": "9e31fcc60dbc2881374c3a2619569a8ad68753b9",
-    "astrbot/core/provider/func_tool_manager.py": "cda0ff8b39a82a0e5dc7f7951eead14f967d015a",
+# Match the pair, never mix files from unrelated releases.
+SOURCES = {
+    ("9e31fcc60dbc2881374c3a2619569a8ad68753b9", "cda0ff8b39a82a0e5dc7f7951eead14f967d015a"): "4.29.4",
+    ("05b34c46d23cc6c21a19cfd6eaf8926d28395543", "cc70fc5cf2929ebed500c031b096ec576e07be17"): "4.30.0",
+    ("395512227e33bff7ed54967e69bb9f7d2dec29a3", "cc70fc5cf2929ebed500c031b096ec576e07be17"): "4.30.4",
+    ("395512227e33bff7ed54967e69bb9f7d2dec29a3", "c77a637b1655b1f0669fc706c848b5bc38cd58cf"): "4.30.5",
 }
 
 
-def load_classes(root, relative, names, namespace):
-    path = root / relative
-    raw = path.read_bytes().replace(b"\r\n", b"\n")
-    sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-    assert sha == EXPECTED[relative], (relative, sha)
+def source(root, relative):
+    raw = (root / relative).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(), raw
+
+
+def load_classes(raw, path, names, namespace):
     parsed = ast.parse(raw.decode(), filename=str(path))
     nodes = [node for node in parsed.body if isinstance(node, ast.ClassDef) and node.name in names]
     assert len(nodes) == len(names)
@@ -54,21 +58,29 @@ async def check(root):
               deprecated=deprecated, Any=typing.Any, Generic=typing.Generic, TContext=typing.TypeVar("TContext"),
               Callable=Callable, Awaitable=Awaitable, AsyncGenerator=AsyncGenerator, ParametersType=dict,
               ToolExecResult=typing.Any, MessageEventResult=object)
-    load_classes(root, "astrbot/core/agent/tool.py", {"ToolSchema", "FunctionTool", "ToolSet"}, ns)
-    load_classes(root, "astrbot/core/provider/func_tool_manager.py", {"_PermissionGuardedTool"}, ns)
+    tool_hash, tools_raw = source(root, "astrbot/core/agent/tool.py")
+    manager_hash, manager_raw = source(root, "astrbot/core/provider/func_tool_manager.py")
+    version = SOURCES[tool_hash, manager_hash]
+    ns["tool_ref"] = lambda tool: NS(key=tool.name)
+    load_classes(tools_raw, "tool.py", {"ToolSchema", "FunctionTool", "ToolSet"}, ns)
+    load_classes(manager_raw, "func_tool_manager.py", {"_PermissionGuardedTool"}, ns)
     wrapper = ns["_PermissionGuardedTool"]
     temp = workspace()
     try:
         path = Path(temp.name) / "host.sqlite3"; database(path)
-        with host(Path(temp.name), (ns["FunctionTool"], ns["ToolSet"]), wrapper) as (plugin_module, _, registry):
+        with host(Path(temp.name), (ns["FunctionTool"], ns["ToolSet"]), wrapper) as (plugin_module, astro, registry):
+            astro.__version__ = version
             context = Context(path); plugin = plugin_module.HistoryQueryPlugin(context, config())
             assert plugin.setup_error is None
             event = Event(); rc = NS(context=NS(event=event)); original_executor = Executor()
             runner = NS(run_context=rc, tool_executor=original_executor)
-            registry[event.unified_msg_origin] = runner
+            if version == "4.29.4":
+                registry[event.unified_msg_origin] = runner
+            else:
+                native_session(runner)
             class Manager:
                 deny = False
-                async def _check_tool_permission(self, name, ctx):
+                async def _check_tool_permission(self, name, ctx, resource_key=None):
                     return "denied by host" if self.deny else None
             manager = Manager()
             try:
@@ -93,9 +105,9 @@ async def check(root):
                 assert runner.tool_executor is original_executor
             finally:
                 await plugin.terminate()
-        print(json.dumps({"status": "passed", "upstream": "AstrBot v4.29.4",
+        print(json.dumps({"status": "passed", "upstream": f"AstrBot v{version} tool sources",
                           "verified": ["real FunctionTool/ToolSet construction", "permission wrapper denial", "find and search", "gate restoration"],
-                          "limitation": "Host lifecycle/executor and adapter are synthetic; not a full AstrBot process."}, indent=2))
+                          "limitation": "Host lifecycle, resource keys, executor and adapter are synthetic; not a full AstrBot process."}, indent=2))
     finally:
         temp.cleanup()
 

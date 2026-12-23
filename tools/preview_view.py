@@ -39,7 +39,7 @@ class Context:
 
 async def persist(value):config.update(copy.deepcopy(value));return True
 async def apply():return None
-editor=ConfigEditor(config,Context(),'4.29.4',lambda:{'query_enabled':config['enabled'],'active_queries':0,
+editor=ConfigEditor(config,Context(),'4.30.5',lambda:{'query_enabled':config['enabled'],'active_queries':0,
     'queued_queries':0,'worker_state':'未启动','runtime_error':None},persist,apply,lambda:False)
 
 BRIDGE=r"""

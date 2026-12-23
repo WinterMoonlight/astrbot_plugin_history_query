@@ -1,9 +1,19 @@
 name: astrbot_plugin_history_query
 display_name: 授权历史查询
-desc: 按用户和平台实例授权的群聊与 AI 私聊历史只读查询，支持来源核对和受限续查。
-version: v0.3.2
+short_desc: 私聊 QQ 机器人，用自然语言查找授权群消息和已保存的 AI 对话。
+desc: |
+  管理员可在 Web UI 中按机器人和用户指定可查的群聊与私聊。授权用户私聊提问，即可查找消息、核对来源、补读上下文或继续查询。
+  仅适用于 AstrBot 内置 Agent、OneBot v11（NapCat）和 SQLite。查询默认关闭，启用后命中片段会交给当前模型生成回答。
+category: ai_context
+tags:
+  - 聊天记录
+  - 历史查询
+  - 权限管理
+  - OneBot
+  - NapCat
+version: "v0.4.0"
 author: WinterMoonlight
 repo: https://github.com/WinterMoonlight/astrbot_plugin_history_query
-astrbot_version: ">=4.29.4"
+astrbot_version: ">=4.29.4,<4.31"
 support_platforms:
   - aiocqhttp

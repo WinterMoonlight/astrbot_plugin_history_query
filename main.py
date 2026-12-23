@@ -1,11 +1,10 @@
-"""AstrBot v4.29.4 integration. No history capture, sending or model calls."""
+"""AstrBot native agent integration. No history capture, sending or model calls."""
 from __future__ import annotations
 
 import asyncio
 import json
 from pathlib import Path
 
-import astrbot
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
@@ -15,10 +14,19 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .history_query.config import Settings
 from .history_query.errors import QueryError
-from .history_query.gate import SUPPORTED_VERSIONS, attach, owns
+from .history_query.gate import supported_version, attach, owns
 from .history_query.service import Service
 from .history_query.state import Principal, Turn
 from .history_query.admin import AdminError, ConfigEditor, PLUGIN_NAME
+
+
+try:
+    from astrbot.api.util import get_astrbot_version
+except ImportError:  # Older cores expose only the module attribute.
+    import astrbot
+
+    def get_astrbot_version():
+        return astrbot.__version__
 
 
 TOOL_DEFINITIONS = {
@@ -56,8 +64,7 @@ class HistoryTool(FunctionTool):
         self._history_action = action
 
     async def call(self, context, **kwargs):
-        event = getattr(getattr(context, "context", None), "event", None)
-        return await self._history_owner.invoke(self._history_action, event, kwargs)
+        return await self._history_owner.invoke(self._history_action, context, kwargs)
 
 
 class HistoryQueryPlugin(Star):
@@ -85,7 +92,7 @@ class HistoryQueryPlugin(Star):
         except Exception:
             self.setup_error = "查询工具注册或宿主接口不兼容，历史查询未启用。"
             logger.warning(self.setup_error)
-        self.editor = ConfigEditor(self.config, context, astrbot.__version__, self.view_status,
+        self.editor = ConfigEditor(self.config, context, get_astrbot_version(), self.view_status,
                                    self.persist_view_settings, self.apply_view_settings, lambda: self.closed)
         try:
             for endpoint, handler, methods in [
@@ -190,7 +197,7 @@ class HistoryQueryPlugin(Star):
         usable = False
         try:
             Principal.from_event(event, self.policy())
-            usable = not self.closed and not self.reconfiguring and not self.setup_error and astrbot.__version__ in SUPPORTED_VERSIONS
+            usable = not self.closed and not self.reconfiguring and not self.setup_error and supported_version(get_astrbot_version())
         except QueryError:
             pass
         if not usable and getattr(req, "func_tool", None):
@@ -204,14 +211,19 @@ class HistoryQueryPlugin(Star):
         try:
             settings = self.policy()
             principal = Principal.from_event(event, settings)
-            if astrbot.__version__ not in SUPPORTED_VERSIONS:
+            version = get_astrbot_version()
+            if not supported_version(version):
                 self.warn_once("unsupported_version")
                 return
-            from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-            from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+            if version == "4.29.4":
+                from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+                from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS as registry
+            else:
+                from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+                registry = None
             for key, (_, previous, binding) in list(self.active.items()):
-                if not previous.working and _ACTIVE_AGENT_RUNNERS.get(previous.principal.origin) is not binding.runner:
-                    binding.close()
+                if not previous.working and not binding.is_current():
+                    binding.close(restore=not previous.locked)
                     self.active.pop(key, None)
             if len(self.active) >= 128 or id(event) in self.active:
                 return  # Never evict a live gate just to admit another request.
@@ -223,7 +235,7 @@ class HistoryQueryPlugin(Star):
                 self.service = Service(self.context, self.policy, database.db_path,
                     Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_history_query")
             turn = Turn.create(principal, event, settings.limits)
-            binding = attach(astrbot.__version__, _ACTIVE_AGENT_RUNNERS, event, run_context,
+            binding = attach(version, registry, event, run_context,
                              turn, self.tools, FunctionToolExecutor, self.wrapper_type)
             self.active[id(event)] = (event, turn, binding)
             self.last_warning = None
@@ -237,13 +249,16 @@ class HistoryQueryPlugin(Star):
 
     @filter.on_agent_done()
     async def done(self, event: AstrMessageEvent, run_context, response):
-        item = self.active.pop(id(event), None)
-        if item is not None and item[0] is event:
+        item = self.active.get(id(event))
+        if item and item[0] is event and item[2].runner.run_context is run_context:
+            self.active.pop(id(event))
             item[2].close()
 
-    async def invoke(self, action, event, arguments):
+    async def invoke(self, action, run_context, arguments):
+        event = getattr(getattr(run_context, "context", None), "event", None)
         item = self.active.get(id(event))
-        if self.closed or self.reconfiguring or self.service is None or item is None or item[0] is not event:
+        if (self.closed or self.reconfiguring or self.service is None or item is None
+                or item[0] is not event or item[2].runner.run_context is not run_context):
             return json.dumps({"status": "unavailable", "message": "当前轮次没有有效的历史查询接入或权限；其他功能不受影响。"}, ensure_ascii=False)
         return await self.service.invoke(action, event, item[1], arguments)
 

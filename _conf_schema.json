@@ -3,7 +3,7 @@
     "description": "启用历史查询",
     "type": "bool",
     "default": false,
-    "hint": "先绑定平台实例与机器人 QQ，再配置查询用户。初始仅兼容经过核验的 AstrBot 4.29.4。"
+    "hint": "先绑定平台实例与机器人 QQ，再配置查询用户。支持 AstrBot 4.29.4 和 4.30.x 稳定版的内置 Agent。"
   },
   "instances": {
     "description": "机器人实例绑定",

@@ -1,23 +1,23 @@
 {
-  "time_utc": "2026-11-14T17:23:51.510491+00:00",
-  "python": "3.14.4",
-  "platform": "Windows-11-10.0.26320-SP0",
-  "tests": 101,
+  "time_utc": "2026-12-23T09:26:13.533540+00:00",
+  "python": "3.12.14",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "tests": 106,
   "failures": 0,
   "errors": 0,
   "skipped": 0,
-  "seconds": 12.900930899999366,
+  "seconds": 7.319289182000034,
   "passed": true,
   "scope": "Synthetic records and host-contract doubles; no server/model calls.",
   "upstream_contract": {
     "status": "passed",
-    "upstream": "AstrBot v4.29.4",
+    "upstream": "AstrBot v4.30.5 tool sources",
     "verified": [
       "real FunctionTool/ToolSet construction",
       "permission wrapper denial",
       "find and search",
       "gate restoration"
     ],
-    "limitation": "Host lifecycle/executor and adapter are synthetic; not a full AstrBot process."
+    "limitation": "Host lifecycle, resource keys, executor and adapter are synthetic; not a full AstrBot process."
   }
 }

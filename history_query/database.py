@@ -15,8 +15,34 @@ from .errors import QueryError, fail
 
 REQUIRED = {
     "platform_message_history": {"id", "platform_id", "user_id", "content", "sender_id", "sender_name", "created_at"},
+}
+JOURNAL = {
+    "conversations_v3": {"id", "conversation_id", "platform_id", "umo", "updated_at"},
+    "conversation_events": {"conversation_ref", "seq", "type", "version", "payload"},
+    "preferences": {"scope", "scope_id", "value"},
+}
+LEGACY = {
     "conversations": {"inner_conversation_id", "conversation_id", "platform_id", "user_id", "content", "updated_at"},
 }
+
+
+# Connection-local metadata projection. Only the host's main sessions are visible.
+MAIN_SESSIONS = """
+CREATE TEMP VIEW history_main_sessions AS
+SELECT c.id AS inner_conversation_id, c.conversation_id, c.platform_id,
+       c.umo AS user_id, c.updated_at
+FROM main.conversations_v3 AS c
+WHERE NOT EXISTS (
+    SELECT 1 FROM main.preferences AS p
+    WHERE p.scope='subagent_session' AND p.scope_id=c.umo
+      AND json_extract(p.value,'$.runtime')='astrbot'
+      AND json_extract(p.value,'$.conversation_id')=c.conversation_id
+)
+"""
+
+
+class HistoryConnection(sqlite3.Connection):
+    sessions = "conversations"
 
 
 def digest(value) -> str:
@@ -69,24 +95,36 @@ class Database:
         self.blob_bytes, self.message_chars = blob_bytes, message_chars
 
     def open(self, seconds):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=min(0.1, seconds))
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, factory=HistoryConnection, timeout=min(0.1, seconds))
         db.row_factory = sqlite3.Row
         try:
-            db.execute("PRAGMA query_only=ON")
+            journal = any(db.execute(f"PRAGMA table_info({name})").fetchone()
+                          for name in ("conversations_v3", "conversation_events"))
+            schema = REQUIRED | (JOURNAL if journal else LEGACY)
             db.execute("PRAGMA cache_size=-1024")
             db.execute("SELECT key FROM json_each('[]')").fetchall()
-            for table, required in REQUIRED.items():
+            for table, required in schema.items():
                 columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 if not required <= columns:
                     fail("schema_unsupported", "宿主历史表结构不兼容，已拒绝读取。")
+            if journal:
+                db.execute(MAIN_SESSIONS)
+                db.sessions = "history_main_sessions"
+            db.execute("PRAGMA query_only=ON")
             version = db.execute("PRAGMA schema_version").fetchone()[0]
             stat = self.path.stat()
             generation = [stat.st_dev, stat.st_ino, version]
             allowed_functions = {"substr", "length", "max", "count", "json_valid", "json_array_length", "coalesce", "like", "glob"}
+            allowed_tables = {*schema, db.sessions, "json_each", "sqlite_master"}
+
             def authorize(op, a, b, database, trigger):
                 if op in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
                     return sqlite3.SQLITE_OK
-                if op == sqlite3.SQLITE_READ and a in {*REQUIRED, "json_each", "sqlite_master"}:
+                if a in {"preferences", "conversations_v3"} and trigger != "history_main_sessions":
+                    return sqlite3.SQLITE_DENY
+                if op == sqlite3.SQLITE_FUNCTION and b == "json_extract" and trigger == "history_main_sessions":
+                    return sqlite3.SQLITE_OK
+                if op == sqlite3.SQLITE_READ and a in allowed_tables:
                     return sqlite3.SQLITE_OK
                 if op == sqlite3.SQLITE_FUNCTION and (b or a or "").lower() in allowed_functions:
                     return sqlite3.SQLITE_OK
@@ -148,9 +186,9 @@ class Database:
             args["allowed"] = json.dumps(allowed)
         upper = request.get("upper")
         if upper is None:
-            upper = db.execute(f"SELECT max(inner_conversation_id) FROM conversations WHERE {where}", args).fetchone()[0] or 0
+            upper = db.execute(f"SELECT max(inner_conversation_id) FROM {db.sessions} WHERE {where}", args).fetchone()[0] or 0
         args["upper"] = upper
-        records = db.execute(f"""SELECT user_id,max(updated_at) AS updated_at FROM conversations
+        records = db.execute(f"""SELECT user_id,max(updated_at) AS updated_at FROM {db.sessions}
             WHERE {where} AND inner_conversation_id<=:upper AND user_id>:after
             GROUP BY user_id ORDER BY user_id LIMIT :size""", args).fetchall()
         sessions = []
@@ -174,7 +212,7 @@ class Database:
             count = db.execute(f"SELECT count(*) FROM (SELECT id FROM platform_message_history WHERE {where} AND id<=:upper AND created_at>=:since AND created_at<:end LIMIT :sample)", {**args, "upper": upper}).fetchone()[0] if args["sample"] else 0
             return {"state": {"upper": upper, "before": None, "start": request.get("start", ""), "end": request["end"], "done": not upper},
                     "sampled": count, "frequency_known": count < args["sample"] or count >= 300, "high": count >= 300, "rows": [], "scanned": count}
-        upper = db.execute("SELECT max(inner_conversation_id) FROM conversations WHERE platform_id=? AND user_id=?", (source.platform, source.key)).fetchone()[0] or 0
+        upper = db.execute(f"SELECT max(inner_conversation_id) FROM {db.sessions} WHERE platform_id=? AND user_id=?", (source.platform, source.key)).fetchone()[0] or 0
         snapshot = request.get("snapshot_at") or datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
         return {"state": {"upper": upper, "before_conv": None, "before_updated": None,
                 "snapshot_at": snapshot, "cid": None, "offset": None, "digest": None,
@@ -243,7 +281,51 @@ class Database:
                 "checked_range": [min(checked), max(checked)] if checked else None,
                 "warnings": [f"{skipped} 条记录过大、无文字或格式不兼容，已跳过。"] if skipped else []}
 
+    def journal_content(self, db, owner):
+        # Only the latest rebase and subsequent appends belong to live context.
+        events = db.execute("""
+            SELECT type, version, length(CAST(payload AS BLOB)) AS size,
+                   CASE WHEN length(CAST(payload AS BLOB))<=:cap THEN payload END AS body
+            FROM conversation_events
+            WHERE conversation_ref=:owner AND type IN ('message.appended','context.rebased')
+              AND seq>=coalesce((SELECT max(seq) FROM conversation_events
+                  WHERE conversation_ref=:owner AND type='context.rebased'), 0)
+            ORDER BY seq""", {"owner": owner, "cap": self.blob_bytes})
+        remaining = self.blob_bytes
+        messages = []
+        try:
+            for event in events:
+                if event["version"] != 1 or event["body"] is None:
+                    return None
+                remaining -= event["size"]
+                if remaining < 0:
+                    return None
+                payload = json.loads(event["body"])
+                if event["type"] == "context.rebased":
+                    entries = payload["messages"]
+                elif payload.get("include_in_context", True):
+                    entries = [payload]
+                else:
+                    continue
+                for entry in entries:
+                    message = entry["message"]
+                    if message.get("_no_save"):
+                        continue
+                    parts = message.get("content")
+                    if isinstance(parts, list):
+                        message["content"] = [part for part in parts
+                                              if not isinstance(part, dict) or not part.get("_no_save")]
+                    messages.append(message)
+            return json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            return None
+
     def ai_document(self, db, source, cid):
+        if db.sessions == "history_main_sessions":
+            owner = db.execute("""SELECT inner_conversation_id FROM history_main_sessions
+                WHERE platform_id=? AND user_id=? AND conversation_id=?""",
+                (source.platform, source.key, cid)).fetchone()
+            return {"content": self.journal_content(db, owner[0])} if owner else None
         row = db.execute("""SELECT inner_conversation_id,conversation_id,updated_at,
           length(CAST(content AS BLOB)) AS size,
           CASE WHEN length(CAST(content AS BLOB))<=? THEN content END AS content
@@ -278,7 +360,7 @@ class Database:
             if time.monotonic() >= deadline:
                 fail("timeout", "读取时间已耗尽。")
             if not state["cid"]:
-                row = db.execute("""SELECT inner_conversation_id,conversation_id,coalesce(updated_at,'') AS modified FROM conversations
+                row = db.execute(f"""SELECT inner_conversation_id,conversation_id,coalesce(updated_at,'') AS modified FROM {db.sessions}
                   WHERE platform_id=? AND user_id=? AND inner_conversation_id<=?
                   AND coalesce(updated_at,'')<=?
                   AND (? IS NULL OR coalesce(updated_at,'')<? OR (coalesce(updated_at,'')=? AND inner_conversation_id<?))
@@ -292,7 +374,7 @@ class Database:
                              before_updated=row["modified"], offset=None, digest=None)
             doc = self.ai_document(db, source, state["cid"])
             if doc is None or doc["content"] is None:
-                warnings.append("一个旧对话已删除、为空或超过大小限制，未读取其正文。")
+                warnings.append("一个旧对话已删除、格式不兼容或超过大小限制，已跳过。")
                 state.update(cid=None, offset=None, digest=None)
                 scanned += 1  # Charge skipped document inspection against bounded work.
                 continue
@@ -327,8 +409,6 @@ class Database:
                     break
             if state["offset"] < 0:
                 state.update(cid=None, offset=None, digest=None)
-                if count == 0:
-                    scanned += 1
         return {"state": state, "rows": rows, "scanned": scanned, "warnings": warnings}
 
     def context(self, db, source, request, deadline):

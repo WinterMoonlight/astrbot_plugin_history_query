@@ -103,3 +103,67 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(page["rows"], [])
         self.assertEqual(page["scanned"], 10)
         self.assertEqual(self.page(self.start("qq-a:GroupMessage:999"), "qq-a:GroupMessage:999")["rows"], [])
+
+
+class JournalTests(unittest.TestCase):
+    source = "qq-a:FriendMessage:123"
+
+    def setUp(self):
+        temp = workspace()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "host.sqlite3"
+        database(path)
+        self.db = sqlite3.connect(path)
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE conversations_v3(id INTEGER PRIMARY KEY,conversation_id,platform_id,umo,updated_at);
+            CREATE TABLE conversation_events(conversation_ref,seq,type,version,payload,PRIMARY KEY(conversation_ref,seq));
+            CREATE TABLE preferences(scope,scope_id,value);
+            INSERT INTO conversations_v3 VALUES
+              (1,'main','qq-a','qq-a:FriendMessage:123','2025-01-01'),
+              (2,'child','qq-a','qq-a:FriendMessage:123','2025-02-01');
+            INSERT INTO preferences VALUES('subagent_session','qq-a:FriendMessage:123',
+              '{"runtime":"astrbot","conversation_id":"child"}');
+        """)
+        self.reader = Database(str(path))
+
+    def append(self, seq, content, owner=1, **flags):
+        payload = {"message": {"role": "user", "content": content}, **flags}
+        self.db.execute("INSERT INTO conversation_events VALUES(?,?,'message.appended',1,?)",
+                        (owner, seq, json.dumps(payload)))
+        self.db.commit()
+
+    def page(self):
+        start = self.reader.run({"op": "start", "source": self.source})
+        return self.reader.run({"op": "page", "source": self.source, "state": start["state"], "limit": 10})
+
+    def test_projection_catalog_and_stale_context(self):
+        self.append(1, "removed")
+        self.append(1, "delegated", owner=2)
+        baseline = {"messages": [{"id": "a", "message": {"role": "assistant", "content": "base"}},
+                                 {"id": "b", "message": {"role": "user", "content": "hidden", "_no_save": True}}]}
+        self.db.execute("INSERT INTO conversation_events VALUES(1,2,'context.rebased',1,?)", (json.dumps(baseline),))
+        self.append(3, "excluded", include_in_context=False)
+        self.append(4, [{"type": "text", "text": "visible"}, {"type": "text", "text": "hidden", "_no_save": True}])
+        catalog = self.reader.run({"op": "catalog_private", "platform": "qq-a"})
+        self.assertEqual(catalog["sources"], [self.source])
+        rows = self.page()["rows"]
+        self.assertEqual([r["text"] for r in rows], ["visible", "base"])
+        request = {"op": "context", "source": self.source, "reference": rows[0]["reference"]}
+        self.assertEqual(len(self.reader.run(request)["rows"]), 2)
+        self.append(5, "new")
+        with self.assertRaises(QueryError):
+            self.reader.run(request)
+
+    def test_unavailable_or_oversized_events_do_not_fall_back(self):
+        self.append(1, "x" * 500)
+        self.reader.blob_bytes = 128
+        self.assertFalse(self.page()["rows"])
+        self.db.execute("INSERT INTO conversation_events VALUES(1,2,'context.rebased',1,NULL)")
+        self.db.commit()
+        self.reader.blob_bytes = 2048
+        self.assertFalse(self.page()["rows"])
+        db, _, _ = self.reader.open(1)
+        self.addCleanup(db.close)
+        with self.assertRaises(sqlite3.DatabaseError):
+            db.execute("SELECT value FROM preferences")

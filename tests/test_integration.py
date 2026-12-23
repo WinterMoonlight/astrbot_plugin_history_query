@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from tests.host_stub import Context, Executor, FunctionTool, PermissionWrapper, ToolSet, host
+from tests.host_stub import Context, Executor, FunctionTool, PermissionWrapper, ToolSet, host, native_session
 from tests.support import Event, config, database, workspace
 
 
@@ -59,8 +59,52 @@ class EntryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, ["host permission denied"])
         self.assertFalse(self.context.calls)
 
-    async def test_unsupported_version_hides_only_own_tools(self):
+    async def test_native_main_session_and_stale_turn(self):
+        self.astrbot.__version__ = "4.30.5"
+        self.registry.clear()
+        self.runner.tool_executor = original = Executor()
+        native_session(self.runner)
+        await self.begin()
+        binding = self.plugin.active[id(self.event)][2]
+        self.assertTrue(binding.valid())
+        other = NS(context=self.rc.context)
+        response = await self.plugin.tools[0].call(other, name="英语群")
+        self.assertEqual(json.loads(response)["status"], "unavailable")
+        await self.plugin.done(self.event, other, None)
+        self.assertTrue(binding.valid())
+        self.rc.context._runtime.active_turn = lambda origin: None
+        self.assertFalse(binding.valid())
+        with self.assertRaises(self.module.QueryError):
+            await binding.begin_read()
+        await self.plugin.done(self.event, self.rc, None)
+        self.assertIs(self.runner.tool_executor, original)
+
+    async def test_native_rejects_delegation_and_unrelated_turns(self):
         self.astrbot.__version__ = "4.30.0"
+        for reason in ("delegated", "origin", "event", "runtime"):
+            with self.subTest(reason=reason):
+                session = native_session(self.runner)
+                agent = self.rc.context
+                if reason == "delegated":
+                    agent._runtime._sessions = {("subagent", "test"): session}
+                elif reason == "origin":
+                    session.umo = "another"
+                elif reason == "event":
+                    agent._output_turn.input.event = Event()
+                else:
+                    agent.agent_session.runtime = "external"
+                await self.begin()
+                self.assertFalse(self.plugin.active)
+                self.assertIs(self.runner.tool_executor, Executor)
+
+    async def test_supported_release_lines(self):
+        for version in ("4.29.4", "4.30.0", "4.30.5", "4.30.12"):
+            self.assertTrue(self.module.supported_version(version))
+        for version in ("4.3.0", "4.29.3", "4.30.0-beta.1", "4.31.0", "4.300.1", ""):
+            self.assertFalse(self.module.supported_version(version))
+
+    async def test_unsupported_version_hides_only_own_tools(self):
+        self.astrbot.__version__ = "4.31.0"
         unrelated = FunctionTool("unrelated", "normal", {})
         request = NS(func_tool=ToolSet([PermissionWrapper(self.plugin.tools[0]), unrelated]))
         await self.plugin.filter_tools(self.event, request)
@@ -68,7 +112,7 @@ class EntryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.func_tool.tools, [unrelated])
         self.assertIs(self.runner.tool_executor, Executor)
         self.assertFalse(self.plugin.active)
-        self.assertEqual(json.loads(await self.plugin.invoke("find", self.event, {"name": "英语群"}))["status"], "unavailable")
+        self.assertEqual(json.loads(await self.plugin.invoke("find", self.rc, {"name": "英语群"}))["status"], "unavailable")
 
     async def test_missing_registry_and_changed_executor_fail_closed(self):
         self.registry.clear(); await self.begin()

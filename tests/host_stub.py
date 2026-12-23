@@ -55,6 +55,17 @@ class Context(MetadataContext):
     def register_web_api(self, *args): self.web_apis.append(args)
 
 
+def native_session(runner):
+    agent = runner.run_context.context
+    turn = NS(input=NS(event=agent.event))
+    session = NS(umo=agent.event.unified_msg_origin, _runner=runner)
+    agent.agent_session = NS(runtime="astrbot", session_id="test")
+    agent._output_turn = turn
+    agent._runtime = NS(_sessions={("main", "test"): session},
+                        active_turn=lambda origin: turn if origin == session.umo else None)
+    return session
+
+
 @contextmanager
 def host(data_path, real_tool_types=None, permission_wrapper=None):
     saved = {key: value for key, value in sys.modules.items() if key == "astrbot" or key.startswith("astrbot.") or key.startswith("_history_test_plugin")}
@@ -62,7 +73,8 @@ def host(data_path, real_tool_types=None, permission_wrapper=None):
              "astrbot.core.agent.tool", "astrbot.core.utils", "astrbot.core.utils.astrbot_path",
              "astrbot.core.provider", "astrbot.core.provider.func_tool_manager", "astrbot.core.pipeline",
              "astrbot.core.pipeline.process_stage", "astrbot.core.pipeline.process_stage.follow_up",
-             "astrbot.core.astr_agent_tool_exec"]
+             "astrbot.core.astr_agent_tool_exec", "astrbot.core.astr_agent_runtime",
+             "astrbot.core.astr_agent_runtime.tool_executor"]
     for name in names:
         module = types.ModuleType(name); module.__path__ = []; sys.modules[name] = module
     astro = sys.modules["astrbot"]; astro.__version__ = "4.29.4"
@@ -82,6 +94,7 @@ def host(data_path, real_tool_types=None, permission_wrapper=None):
     sys.modules["astrbot.core.utils.astrbot_path"].get_astrbot_data_path = lambda: str(data_path)
     sys.modules["astrbot.core.provider.func_tool_manager"]._PermissionGuardedTool = permission_wrapper or PermissionWrapper
     sys.modules["astrbot.core.astr_agent_tool_exec"].FunctionToolExecutor = Executor
+    sys.modules["astrbot.core.astr_agent_runtime.tool_executor"].FunctionToolExecutor = Executor
     registry = sys.modules["astrbot.core.pipeline.process_stage.follow_up"]._ACTIVE_AGENT_RUNNERS = {}
     package = types.ModuleType("_history_test_plugin"); package.__path__ = [str(ROOT)]; sys.modules[package.__name__] = package
     spec = importlib.util.spec_from_file_location("_history_test_plugin.main", ROOT / "main.py")

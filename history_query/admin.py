@@ -8,7 +8,7 @@ import json
 from dataclasses import asdict
 
 from .config import Limits, Settings, Source, identifier, platform
-from .gate import SUPPORTED_VERSIONS
+from .gate import supported_version
 from .metadata import Metadata
 
 
@@ -116,7 +116,7 @@ class ConfigEditor:
         return {"config": config, "revision": revision(raw), "defaults": defaults(),
                 "limits": {key: list(bounds) for key, bounds in LIMIT_RANGES.items()},
                 "available_instances": self.available_instances(),
-                "status": {"astrbot_version": self.version, "version_supported": self.version in SUPPORTED_VERSIONS,
+                "status": {"astrbot_version": self.version, "version_supported": supported_version(self.version),
                            **self.runtime()}}
 
     async def get(self, username, plugin_name):

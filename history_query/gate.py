@@ -1,14 +1,35 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
-from typing import Any
+import re
 
 from .errors import fail
 from .state import Turn
 
 
-SUPPORTED_VERSIONS = frozenset({"4.29.4"})
+def supported_version(version):
+    return version == "4.29.4" or bool(re.fullmatch(r"4\.30\.(?:0|[1-9][0-9]*)", version or ""))
+
+
+def current_runner(version, registry, event, context):
+    origin = event.unified_msg_origin
+    if version == "4.29.4":
+        return registry.get(origin) if isinstance(registry, dict) else None
+
+    # 4.30 tracks native main turns separately from delegated sessions.
+    agent = context.context
+    runtime = getattr(agent, "_runtime", None)
+    ref = getattr(agent, "agent_session", None)
+    sessions = getattr(runtime, "_sessions", None)
+    if getattr(ref, "runtime", None) != "astrbot" or not isinstance(sessions, dict):
+        return None
+    session = sessions.get(("main", ref.session_id))
+    if session is None or getattr(session, "umo", None) != origin:
+        return None
+    turn = runtime.active_turn(origin)
+    if turn is None or turn is not agent._output_turn or turn.input.event is not event:
+        return None
+    return getattr(session, "_runner", None)
 
 
 def owns(tool, owned, permission_wrapper=None):
@@ -40,11 +61,12 @@ class GatedExecutor:
 
 
 class Binding:
-    def __init__(self, runner, gate):
+    def __init__(self, runner, gate, is_current):
+        self.is_current = is_current
         self.runner, self.gate = runner, gate
 
     def valid(self):
-        return self.runner.tool_executor is self.gate and not self.gate.turn.closed
+        return self.runner.tool_executor is self.gate and not self.gate.turn.closed and self.is_current()
 
     async def begin_read(self):
         async with self.gate.turn.admission:
@@ -60,9 +82,13 @@ class Binding:
 
 def attach(version, registry, event, context, turn, owned, expected_executor, permission_wrapper):
     """Version-bound, request-local mutation; never patches a host class/global tool."""
-    if version not in SUPPORTED_VERSIONS or not isinstance(registry, dict):
+    if not supported_version(version):
         fail("unsupported_version", "当前 AstrBot 版本或内部接入不受支持，仅停用历史查询。")
-    runner = registry.get(event.unified_msg_origin)
+
+    def resolve():
+        return current_runner(version, registry, event, context)
+
+    runner = resolve()
     if runner is None or getattr(runner, "run_context", None) is not context:
         fail("bridge_unavailable", "无法核对当前运行中的 Agent，已拒绝历史查询。")
     if context.context.event is not event or turn.event is not event:
@@ -73,7 +99,7 @@ def attach(version, registry, event, context, turn, owned, expected_executor, pe
     if not inspect.isasyncgenfunction(delegate.execute):
         fail("bridge_unavailable", "工具执行协议不兼容。")
     gate = GatedExecutor(delegate, turn, owned, permission_wrapper)
-    binding = Binding(runner, gate)
+    binding = Binding(runner, gate, lambda: resolve() is runner)
     runner.tool_executor = gate
     turn.bridge = binding
     return binding
